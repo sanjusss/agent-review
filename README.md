@@ -47,7 +47,7 @@ cp models.conf.example models.conf
 | `codex` | `codex` | `codex exec`，项目只读，仅放行当次结果目录写权限 |
 | `kimi` | `kimi` | 非交互模式，通过 `--add-dir` 放行当次结果目录 |
 | `cursor` | `cursor-agent` | 非交互模式，通过 `--add-dir` 放行当次结果目录 |
-| `agycli` | `agy` | `--mode accept-edits`，`--print-timeout` 跟随剩余预算 |
+| `agycli` | `agy` | `--mode accept-edits`，`--print-timeout` 跟随剩余预算；每次尝试结束（含超时、中断）后用 `agy conversations clean` 删除本次会话 |
 | `devin` | `devin` | `-p` 非交互模式 |
 
 ## 配置

@@ -19,35 +19,45 @@ import threading
 import time
 import uuid
 
-from review_backends import BACKENDS, command, effort_error, execute
+from review_backends import BACKENDS, command, delete_sessions, effort_error, execute
 
 ROOT = Path(__file__).resolve().parent.parent
 
-REVIEW_RULES = '''你是一名专业的代码审查者。所有模型独立审核同一完整范围。
-允许读取文件、搜索代码和检查依赖；严禁修改、创建、删除被审核项目中的任何文件，禁止编译代码，禁止运行被审核程序。
-本次唯一允许写入和编辑的文件是下方的“本次结果文件”；禁止读写其他临时目录，禁止读取其他审核模型的结论。
-审核描述列的是入口，必须继续读取判断所需的调用方和依赖。不要自行把审核交给新的会话或子代理。
-以下五类问题不输出：过度防御（针对不可能出现的输入或状态）；设计范围内的预期行为；
-无实际影响的风格偏好；受框架、第三方库或历史接口约束而无法修复；现有调用链中无法触发。
-每条发现必须说明触发条件、实际影响、涉及文件路径和具体行号。代码标识符使用反引号。'''
+EXCLUDED = '''以下五类问题不输出：
+- 过度防御：要求为不可能出现的输入或状态增加防御代码；
+- 设计范围内的行为：符合设计意图或既有约定；
+- 风格偏好：无实际影响的代码风格偏好；
+- 无法修复：受框架、第三方库或历史接口约束，技术上无法修复；
+- 无法触发：现有调用链和运行条件下不可到达。'''
 
-REVIEW_OUTPUT = '''审核结论用 Markdown 写入本次结果文件，不要输出 JSON，不要在结果文件中写“审核中”等进度占位文字：
+REVIEW_RULES = '''你是一名专业的代码审查者，独立审核下方“审核内容”给出的完整范围，不要只挑其中一部分。
+允许读取文件、搜索代码和检查依赖；严禁修改、创建、删除被审核项目中的任何文件，禁止编译代码，禁止运行被审核程序。
+本次只允许写入和编辑下方的“本次结果文件”，只允许读取被审核项目和下方的“本次提示词文件”；禁止读写其他临时目录。
+审核内容列的是入口，必须继续读取判断所需的调用方和依赖。不要自行把审核交给新的会话或子代理。
+''' + EXCLUDED
+
+REVIEW_OUTPUT = '''每条发现写清标题、严重程度（严重/一般/建议）、触发条件、实际影响、涉及文件路径和具体行号，代码标识符使用反引号。
+审核结论用 Markdown 写入本次结果文件，不要输出 JSON，不要在结果文件中写“审核中”等进度占位文字：
 1. 边审核边记录：每核实确认一条有效问题，立即按格式写入本次结果文件。
 2. 随核实随修正：继续查调用链和依赖时，若发现已写入的问题不成立或重复，立即编辑结果文件删除；若严重程度、触发条件或行号有误，立即编辑修正。
-3. 结束前通读复核：全部范围检查完毕后，若没有任何有效问题，在本次结果文件中写“未发现问题”，并说明检查了哪些文件、核对过哪些调用关系。若有问题，重新读取本次结果文件，剔除上述五类不输出条目。确认所有问题按严重程度（严重/一般/建议）排列，且每条写清标题、严重程度、触发条件、实际影响、涉及文件与行号。
+3. 结束前通读复核：全部范围检查完毕后，若没有任何有效问题，在本次结果文件中写“未发现问题”，并说明检查了哪些文件、核对过哪些调用关系。若有问题，重新读取本次结果文件，剔除上述五类不输出条目，确认所有问题按严重程度排列且每条要素齐全。
 确认本次结果文件保存定稿后即可结束，回复正文只需简短说明已完成，不必重复输出报告全文。'''
 
-SUMMARY_RULES = '''你是代码审核汇总者。只合并、整理相同问题，不核实问题，不读取源码，不添加新问题，不删除任何原始发现。
-严禁修改被审核项目文件、编译代码或运行被审核程序；本次唯一允许写入和编辑的文件是下方的“本次结果文件”。
+SUMMARY_RULES = '''你是代码审核汇总者。下方已给出各审核模型的全部结论，你的工作是合并、整理相同问题。
+不核实问题、不改判、不添加新问题，不删除任何原始发现。
+允许查看被审核项目的源码，但只用于看懂原始发现、判断不同模型的发现是否指向同一问题；不要为了核实、改判或寻找新问题而读源码。
+严禁修改被审核项目文件、编译代码或运行被审核程序。
+本次只允许写入和编辑下方的“本次结果文件”，只允许读取被审核项目和下方的“本次提示词文件”；禁止读写其他临时目录。
 合并后的每条发现必须保留完整触发条件、影响、文件行号，并注明提出该问题的模型名称。
-有的模型可能中途超时，正文不完整，按已有内容处理并在报告里说明。
-请将合并去重后的 Markdown 报告正文写入本次结果文件，不要输出 JSON，禁止写入运行目录或状态表。
+报告中的发现按严重程度（严重/一般/建议）排列；同一问题各模型给出的严重程度不一致时，按最高者归类，并注明各模型的判断。
+标注“未完成”的模型正文可能中断，按已有内容处理。“未完成”和“未产出正文”的模型，在报告末尾用一两句话说明，不写状态表。
+请将合并去重后的 Markdown 报告正文写入本次结果文件，不要输出 JSON。
 
 写入初稿后，必须重新读取本次结果文件逐项自检，发现遗漏或偏差直接编辑本次结果文件修正后再结束：
-1. 输入中每个有正文的模型是否都已处理；未完成模型是否已在报告中说明
+1. 输入中每个有正文的模型是否都已处理；未完成和未产出正文的模型是否已在报告末尾说明
 2. 合并后的每条发现是否保留触发条件、影响、文件行号，并注明提出该问题的模型名称
-3. 确认未添加新问题、未删除任何原始发现、未自行核实或改判
-4. 相同问题已合并，不同问题仍为独立条目
+3. 确认未添加新问题、未删除任何原始发现、未自行核实；严重程度只按上述规则归类
+4. 相同问题已合并，不同问题仍为独立条目，且按严重程度排列
 确认本次结果文件修订完毕后，回复正文只需简短说明已完成，不必重复输出报告全文。'''
 
 
@@ -196,21 +206,25 @@ class ReviewRun:
             with (self.directory / 'run.log').open('a', encoding='utf-8') as handle:
                 handle.write(time.strftime('%Y-%m-%d %H:%M:%S ') + message + '\n')
 
-    def review_prompt(self, result_file):
+    def review_prompt(self, result_file, prompt_file):
         return (REVIEW_RULES + '\n' + REVIEW_OUTPUT
                 + f"\n\n审核内容：{self.state['content']}"
                 + f"\n被审核项目目录（只读）：{self.state['work_dir']}"
+                + f"\n本次提示词文件（只读）：{prompt_file}"
                 + f"\n本次结果文件（唯一可写路径）：{result_file}\n")
 
-    def summary_prompt(self, answers, result_file):
+    def summary_prompt(self, answers, missing, result_file, prompt_file):
         blocks = []
         for item in answers:
             state = '完成' if item['status'] == 'complete' else '未完成，正文可能中断'
             blocks.append(f"### 模型 {item['model']}（{state}）\n{item['text']}")
+        missing_text = '、'.join(f"{item['model']}（{item['error'] or '无正文'}）" for item in missing) or '无'
         return (SUMMARY_RULES
                 + f"\n\n审核范围：{self.state['content']}"
-                + f"\n被审核项目目录（只读）：{self.state['work_dir']}"
+                + f"\n被审核项目目录（只读，仅用于理解和合并发现）：{self.state['work_dir']}"
+                + f"\n本次提示词文件（只读）：{prompt_file}"
                 + f"\n本次结果文件（唯一可写路径）：{result_file}"
+                + f"\n未产出正文的模型：{missing_text}"
                 + '\n\n以下是各模型的审核结论：\n\n' + '\n\n'.join(blocks) + '\n')
 
     def run_cli(self, model, build_prompt, output_dir, deadline, summary=False, aggregate=None):
@@ -220,8 +234,8 @@ class ReviewRun:
         result_file = result_dir / 'result.md'
         input_dir = output_dir / 'input'
         input_dir.mkdir(parents=True, exist_ok=True)
-        prompt = build_prompt(result_file)
         prompt_file = input_dir / 'prompt.txt'
+        prompt = build_prompt(result_file, prompt_file)
         prompt_file.write_text(prompt, encoding='utf-8')
         # 避免超长命令行；模型读取同一份完整提示。
         use_prompt_file = len(prompt.encode()) > 48000
@@ -241,6 +255,11 @@ class ReviewRun:
         if seconds <= 0:
             return 124, 0.0, '时间预算已用完', '', False
         rc, elapsed, reason = execute(args, env, self.state['work_dir'], output_dir, seconds, self.stop, aggregate)
+        ids, error = delete_sessions(model['backend'], output_dir, env, self.state['work_dir'])
+        if error:
+            self.log(f"删除会话失败：{model['name']}，{' '.join(ids)}，{error}")
+        elif ids:
+            self.log(f"已删除会话：{model['name']}，{' '.join(ids)}")
         exists = result_file.is_file()
         text = result_file.read_text(encoding='utf-8', errors='replace').strip() if exists else ''
         return rc, elapsed, reason, text, exists
@@ -314,19 +333,18 @@ class ReviewRun:
                 self.save()
 
     def model_answers(self):
-        answers = []
+        """返回 (有正文的模型, 未产出正文的模型)。"""
+        answers, missing = [], []
         for model in self.state['models'].values():
-            if not model.get('answer'):
-                continue
-            path = Path(model['answer'])
-            if not path.is_file():
-                continue
-            text = path.read_text(encoding='utf-8', errors='replace').strip()
+            path = Path(model['answer']) if model.get('answer') else None
+            text = path.read_text(encoding='utf-8', errors='replace').strip() if path and path.is_file() else ''
             if text:
                 answers.append(dict(model=model['name'], status=model['status'], text=text))
-        return answers
+            else:
+                missing.append(dict(model=model['name'], error=model.get('error', '')))
+        return answers, missing
 
-    def summarize(self, answers):
+    def summarize(self, answers, missing):
         summary_dir = self.directory / 'summary'
         summary_dir.mkdir(exist_ok=True)
         for attempt in range(1, 4):
@@ -336,7 +354,7 @@ class ReviewRun:
             target = summary_dir / f'attempt-{attempt}'
             self.log(f'汇总第 {attempt}/3 次尝试')
             rc, elapsed, _reason, text, _exists = self.run_cli(
-                self.state['summarizer'], lambda result_file: self.summary_prompt(answers, result_file),
+                self.state['summarizer'], lambda result_file, prompt_file: self.summary_prompt(answers, missing, result_file, prompt_file),
                 target, deadline, summary=True)
             ok = rc == 0 and bool(text)
             self.state['summary_attempts'].append(dict(attempt=attempt, rc=rc, elapsed=elapsed,
@@ -356,7 +374,7 @@ class ReviewRun:
             if self.stop.is_set():
                 self.state['status'] = 'interrupted'
                 return 130
-            answers = self.model_answers()
+            answers, missing = self.model_answers()
             completed = sum(model['status'] == 'complete' for model in self.state['models'].values())
             self.state['status'] = 'complete' if completed == len(self.state['models']) else (
                 'partial' if completed else 'failed')
@@ -365,7 +383,7 @@ class ReviewRun:
             if not completed:
                 self.log('没有模型完整完成；原始输出已保留。')
                 return 1
-            body = self.summarize(answers)
+            body = self.summarize(answers, missing)
             if self.stop.is_set():
                 self.state['status'] = 'interrupted'
                 return 130

@@ -151,7 +151,9 @@ model = a
         self.assertEqual({row["request"]["model"] for row in rows}, set("abcdef"))
         result_files = {row["result_file"] for row in rows}
         self.assertEqual(len(result_files), 6)
-        prompts = {row["request"]["prompt"].replace(row["result_file"], "<RESULT_FILE>") for row in rows}
+        prompts = {row["request"]["prompt"].replace(row["result_file"], "<RESULT_FILE>")
+                   .replace(str(Path(row["result_file"]).parent.parent / "input" / "prompt.txt"), "<PROMPT_FILE>")
+                   for row in rows}
         self.assertEqual(len(prompts), 1)
         self.assertIn("审核代码", prompts.pop())
         self.assertTrue(all(row["cwd"] == str(self.project) for row in rows))
@@ -201,6 +203,13 @@ model = a
         self.assertIn("重新读取本次结果文件逐项自检", summary_prompt)
         self.assertIn("本次结果文件（唯一可写路径）：", summary_prompt)
         self.assertNotIn("AGENT_REVIEW_JSON", summary_prompt)
+        self.assertIn("未产出正文的模型：无", summary_prompt)
+        self.assertIn("不要为了核实", summary_prompt)
+        self.assertIn("按严重程度", summary_prompt)
+        self.assertNotIn("所有模型", review_prompt)
+        self.assertIn("本次提示词文件（只读）：", review_prompt)
+        self.assertIn("无实际影响的代码风格偏好", review_prompt)
+        self.assertNotIn("无效缺陷", review_prompt)
 
     def test_every_backend_can_summarize(self):
         for model in "abcdef":
@@ -233,7 +242,8 @@ model = a
         self.assertIn("汇总结论", report)
         summary_prompt = self.calls("summary")[0]["request"]["prompt"]
         self.assertIn("模型 a", summary_prompt)
-        self.assertNotIn("模型 b", summary_prompt)
+        self.assertNotIn("### 模型 b", summary_prompt)
+        self.assertIn("未产出正文的模型：b（未生成结果文件）", summary_prompt)
 
     def test_summary_failure_does_not_replace_old_report(self):
         report = self.project / "report.md"
@@ -361,6 +371,20 @@ model = a
                 process.communicate(timeout=8)
             unrelated.terminate()
             unrelated.wait(timeout=3)
+
+    def test_agy_conversations_are_deleted_after_each_attempt(self):
+        self.set_rules({"review:e": {"mode": "partial_then_sleep"}})
+        run, _ = self.result(self.invoke("--review-models", "a e", "--summarizer-model", "e",
+                                         "--review-timeout", "2s", "审核代码", defaults=False), status="partial")
+        agy_rows = [row for row in self.calls() if row["request"]["model"] == "e"]
+        self.assertEqual(len(agy_rows), 2)
+        for row in agy_rows:
+            self.assertIn("--disable-slash-commands", row["argv"])
+            self.assertEqual(row["argv"][row["argv"].index("--output-format") + 1], "stream-json")
+        cleaned = [json.loads(line) for line in (self.root / "cleaned.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(sorted(args[-1] for args in cleaned), sorted(f"mock-{row['pid']}" for row in agy_rows))
+        self.assertTrue(all(args[:3] == ["conversations", "clean", "--yes"] for args in cleaned))
+        self.assertIn("已删除会话", (run / "run.log").read_text(encoding="utf-8"))
 
     def test_effort_is_passed_to_supported_backends(self):
         self.config.write_text("""[a]

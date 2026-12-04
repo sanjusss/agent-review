@@ -42,9 +42,23 @@ def emit_stdout(text):
     elif Path(sys.argv[0]).name == "cursor-agent" and "stream-json" in sys.argv:
         print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}},
                          ensure_ascii=False), flush=True)
+    elif Path(sys.argv[0]).name == "agy" and "stream-json" in sys.argv:
+        print(json.dumps({"event": "step_update", "step_update": {"conversation_id": agy_conversation_id(),
+                                                                  "text_delta": text}}, ensure_ascii=False), flush=True)
     else:
         print(text, flush=True)
 
+
+def agy_conversation_id():
+    return f"mock-{os.getpid()}"
+
+
+def agy_clean():
+    """记录 `agy conversations clean` 调用，供测试核对被删除的会话。"""
+    with Path(os.environ["MOCK_LOG"]).with_name("cleaned.jsonl").open("a", encoding="utf-8") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        stream.write(json.dumps(sys.argv[1:], ensure_ascii=False) + "\n")
+    return 0
 
 def write_result(result_file, body):
     result_file.parent.mkdir(parents=True, exist_ok=True)
@@ -93,6 +107,10 @@ def resolve_result_file(prompt, allowed_root):
 
 
 def main():
+    if Path(sys.argv[0]).name == "agy" and sys.argv[1:3] == ["conversations", "clean"]:
+        return agy_clean()
+    if Path(sys.argv[0]).name == "agy" and "stream-json" in sys.argv:
+        print(json.dumps({"event": "init", "conversation_id": agy_conversation_id()}), flush=True)
     role = os.environ.get("AGENT_REVIEW_ROLE", "review")
     model = os.environ.get("AGENT_REVIEW_MODEL", "")
     allowed_root = Path(os.environ["MOCK_CONTROL"]).resolve().parent

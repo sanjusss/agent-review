@@ -11,6 +11,11 @@ import subprocess
 import time
 
 BACKENDS = ('opencode', 'codex', 'kimi', 'cursor', 'agycli', 'devin')
+CONVERSATION_ID = re.compile(r'"conversation_id"\s*:\s*"([0-9A-Za-z-]+)"')
+
+
+def agy_executable():
+    return shutil.which('agy') or str(Path.home() / '.local/bin/agy')
 
 
 def effort_error(backend, model_id, effort):
@@ -54,11 +59,12 @@ def command(backend, model_id, prompt, work_dir, result_dir, seconds, summary=Fa
             args += ['--add-dir', directory]
         args += ['--model', model_id, '--output-format', 'stream-json', prompt]
     elif backend == 'agycli':
-        executable = shutil.which('agy') or str(Path.home() / '.local/bin/agy')
-        args = [executable, '-p', prompt, '--mode', 'accept-edits', '--dangerously-skip-permissions']
+        args = [agy_executable(), '-p', prompt, '--mode', 'accept-edits', '--dangerously-skip-permissions',
+                '--disable-slash-commands']
         for directory in extra_dirs:
             args += ['--add-dir', directory]
-        args += ['--output-format', 'text', '--model', model_id]
+        # `stream-json` 首个事件即带会话 ID，超时被终止时也能据此删除会话。
+        args += ['--output-format', 'stream-json', '--model', model_id]
         if effort:
             args += ['--effort', effort]
         args += ['--print-timeout', f'{max(1, math.ceil(seconds))}s']
@@ -76,6 +82,28 @@ def command(backend, model_id, prompt, work_dir, result_dir, seconds, summary=Fa
                 '--agent', role, '--title', 'agent-review-summary' if summary else 'agent-review',
                 '--format', 'json', prompt]
     return args, env
+
+
+def delete_sessions(backend, output_dir, env, cwd, seconds=60):
+    """删除本次尝试在后端留下的会话，返回 (会话 ID 列表, 错误说明)。目前只处理 `agycli`。"""
+    if backend != 'agycli':
+        return [], ''
+    try:
+        text = (Path(output_dir) / 'stdout.log').read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return [], ''
+    ids = list(dict.fromkeys(CONVERSATION_ID.findall(text)))
+    if not ids:
+        return [], ''
+    try:
+        done = subprocess.run([agy_executable(), 'conversations', 'clean', '--yes', *ids], cwd=cwd, env=env,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              timeout=seconds)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return ids, str(exc)
+    if done.returncode:
+        return ids, f'退出码 {done.returncode}：' + done.stdout.decode(errors='replace').strip()[-500:]
+    return ids, ''
 
 
 def stop_group(process, sig):
