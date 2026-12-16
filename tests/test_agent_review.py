@@ -15,6 +15,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = ROOT / "agent-review.sh"
 MOCK = ROOT / "tests" / "mock_cli.py"
+BOTH = "review_enabled = true\nsummary_enabled = true\n"
 
 
 class ReviewIntegrationTests(unittest.TestCase):
@@ -32,25 +33,25 @@ class ReviewIntegrationTests(unittest.TestCase):
         self.tmpdir = self.root / "runs"
         self.tmpdir.mkdir()
         self.config = self.root / "models.ini"
-        self.config.write_text("""[a]
+        self.config.write_text(f"""[a]
 model = mock/a
 backend = opencode
-[b]
+{BOTH}[b]
 model = mock/b
 backend = codex
-[c]
+{BOTH}[c]
 model = mock/c
 backend = kimi
-[d]
+{BOTH}[d]
 model = mock/d
 backend = cursor
-[e]
+{BOTH}[e]
 model = mock/e
 backend = agycli
-[f]
+{BOTH}[f]
 model = mock/f
 backend = devin
-[summarizer]
+{BOTH}[summarizer]
 model = a
 """, encoding="utf-8")
         self.control = self.root / "control.json"
@@ -106,7 +107,7 @@ model = a
         self.assertTrue((first / "report.md").is_file())
         self.assertEqual(len(self.calls("review")), 4)
         self.assertEqual(len(self.calls("summary")), 2)
-        self.assertEqual(data1["version"], 2)
+        self.assertEqual(data1["version"], 3)
 
     def test_legacy_positionals_and_relative_report(self):
         report = self.project / "reports" / "review.md"
@@ -252,22 +253,43 @@ model = a
                 report.write_text("原有报告，不应替换\n", encoding="utf-8")
                 self.set_rules({"summary": {"mode": mode}})
                 before = len(self.calls("summary"))
-                self.result(self.invoke("审核代码", str(report)), code=1, status="failed")
+                process = self.invoke("审核代码", str(report))
+                _, data = self.result(process, code=2, status="summary_failed")
                 self.assertEqual(report.read_text(encoding="utf-8"), "原有报告，不应替换\n")
-                self.assertEqual(len(self.calls("summary")) - before, 3)
+                self.assertEqual(len(self.calls("summary")) - before, 1)
+                self.assertIn("审核状态：summary_failed", process.stdout)
+                self.assertIn("调用方需直接读取以下审核结果", process.stdout)
+                for model in data["models"].values():
+                    self.assertIn(model["answer"], process.stdout)
+                    self.assertTrue(Path(model["answer"]).is_file())
+                self.assertFalse(data["summary"]["complete"])
+                self.assertTrue(data["summary"]["error"])
 
     def test_summary_timeout_does_not_publish(self):
         self.set_rules({"summary": {"mode": "sleep"}})
-        run, _ = self.result(self.invoke("--summary-timeout", "1s", "审核代码"), code=1, status="failed")
+        run, data = self.result(self.invoke("--summary-timeout", "1s", "审核代码"), code=2, status="summary_failed")
         self.assertFalse((run / "report.md").exists())
         self.assertEqual(len(self.calls("review")), 2)
-        self.assertEqual(len(self.calls("summary")), 3)
+        self.assertEqual(len(self.calls("summary")), 1)
+        self.assertEqual(data["summary"]["rc"], 124)
 
-    def test_summary_retry_uses_new_candidate(self):
+    def test_summary_is_not_retried(self):
         self.set_rules({"summary": [{"mode": "empty"}, {}]})
-        run, _ = self.result(self.invoke("审核代码"), status="complete")
-        self.assertEqual(len(self.calls("summary")), 2)
-        self.assertIn("汇总结论", (run / "report.md").read_text(encoding="utf-8"))
+        process = self.invoke("审核代码")
+        run, _ = self.result(process, code=2, status="summary_failed")
+        self.assertEqual(len(self.calls("summary")), 1)
+        self.assertFalse((run / "report.md").exists())
+        self.assertIn("未产出正文的模型：无", process.stdout)
+
+    def test_summary_failure_lists_partial_and_missing_models(self):
+        self.set_rules({"review:a": {"mode": "partial_then_sleep"},
+                        "review:b": {"mode": "empty"},
+                        "summary": {"mode": "fail"}})
+        process = self.invoke("--review-models", "a b c", "--review-timeout", "2s", "审核代码")
+        _, data = self.result(process, code=2, status="summary_failed")
+        self.assertIn(f"- a（未完成，正文可能中断）：{data['models']['m1']['answer']}", process.stdout)
+        self.assertIn(f"- c（完成）：{data['models']['m3']['answer']}", process.stdout)
+        self.assertIn("未产出正文的模型：b（未生成结果文件）", process.stdout)
 
     def test_large_answers_use_prompt_file(self):
         self.set_rules({"review": {"body_size": 30000}})
@@ -329,6 +351,9 @@ model = a
         self.assertEqual(report.strip(), "## 汇总结论\n\n合并后的结论：空值处理需要补充校验，位置在 `src/a.py` 第 1-2 行。")
         for text in ("运行编号", "审核范围", "模型状态", "models/m", "answer.md", "空值导致请求失败"):
             self.assertNotIn(text, report)
+        self.assertTrue((run / "summary" / "report-body.md").is_file())
+        self.assertTrue((run / "summary" / "result" / "result.md").is_file())
+        self.assertFalse((run / "summary" / "attempt-1").exists())
 
     def test_report_replaces_final_symlink_without_overwriting_its_target(self):
         target = self.root / "unrelated-old-report.md"
@@ -387,27 +412,27 @@ model = a
         self.assertIn("已删除会话", (run / "run.log").read_text(encoding="utf-8"))
 
     def test_effort_is_passed_to_supported_backends(self):
-        self.config.write_text("""[a]
+        self.config.write_text(f"""[a]
 model = mock/a
 backend = opencode
 effort = low
-[b]
+{BOTH}[b]
 model = mock/b
 backend = codex
 effort = xhigh
-[d]
+{BOTH}[d]
 model = mock/d
 backend = cursor
 effort = medium
-[e]
+{BOTH}[e]
 model = mock/e
 backend = agycli
 effort = max
-[g]
+{BOTH}[g]
 model = mock/g[context=1m]
 backend = cursor
 effort = high
-[summarizer]
+{BOTH}[summarizer]
 model = a
 """, encoding="utf-8")
         self.result(self.invoke("--review-models", "a b d e g", "审核代码"), status="complete")
@@ -423,7 +448,7 @@ model = a
         listed = self.invoke("--list-models", defaults=False)
         self.assertEqual(listed.returncode, 0, listed.stdout)
         a_row = next(line.split() for line in listed.stdout.splitlines() if line.split()[:1] == ["a"])
-        self.assertEqual(a_row, ["a", "mock/a", "opencode", "low"])
+        self.assertEqual(a_row, ["a", "mock/a", "opencode", "low", "review,summary"])
 
     def test_effort_defaults_when_unset(self):
         text = self.config.read_text(encoding="utf-8")
@@ -438,7 +463,7 @@ model = a
         listed = self.invoke("--list-models", defaults=False)
         self.assertEqual(listed.returncode, 0, listed.stdout)
         a_row = next(line.split() for line in listed.stdout.splitlines() if line.split()[:1] == ["a"])
-        self.assertEqual(a_row[-1], "-")
+        self.assertEqual(a_row[3], "-")
 
     def test_invalid_effort_fails_before_launch(self):
         sections = {
@@ -453,13 +478,143 @@ model = a
         }
         for name, section in sections.items():
             with self.subTest(name=name):
-                self.config.write_text("[a]\nmodel = mock/a\nbackend = opencode\n"
-                                       f"[{name}]\n{section}"
+                self.config.write_text(f"[a]\nmodel = mock/a\nbackend = opencode\n{BOTH}"
+                                       f"[{name}]\n{section}{BOTH}"
                                        "[summarizer]\nmodel = a\n", encoding="utf-8")
                 result = self.invoke("审核代码", defaults=False)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn("错误：", result.stdout)
                 self.assertIn(name, result.stdout)
+                self.assertEqual(self.calls(), [])
+
+    def write_role_config(self):
+        self.config.write_text("""[a]
+model = mock/a
+backend = opencode
+review_enabled = true
+summary_enabled = true
+[b]
+model = mock/b
+backend = codex
+review_enabled = true
+summary_enabled = false
+[c]
+model = mock/c
+backend = kimi
+review_enabled = false
+summary_enabled = true
+[d]
+model = mock/d
+backend = cursor
+review_enabled = false
+summary_enabled = false
+[summarizer]
+model = c
+""", encoding="utf-8")
+
+    def test_roles_select_default_reviewers_and_summarizer(self):
+        self.write_role_config()
+        _, data = self.result(self.invoke("--review-timeout", "5s", "--summary-timeout", "3s",
+                                          "审核代码", defaults=False), status="complete")
+        self.assertEqual({row["request"]["model"] for row in self.calls("review")}, {"a", "b"})
+        self.assertTrue(self.calls("summary"))
+        self.assertEqual({row["request"]["model"] for row in self.calls("summary")}, {"c"})
+        self.assertEqual({model["name"] for model in data["models"].values()}, {"a", "b"})
+        listed = self.invoke("--list-models", defaults=False)
+        self.assertEqual(listed.returncode, 0, listed.stdout)
+        rows = [line.split() for line in listed.stdout.splitlines()
+                if line.split() and line.split()[0] in ("a", "b", "c", "d")]
+        self.assertEqual([row[-1] for row in rows], ["review,summary", "review", "summary", "disabled"])
+        self.assertIn("default_summarizer=c", listed.stdout)
+
+    def test_default_summarizer_without_section_uses_first_summary_enabled(self):
+        self.config.write_text("""[a]
+model = mock/a
+backend = opencode
+review_enabled = true
+summary_enabled = false
+[b]
+model = mock/b
+backend = codex
+review_enabled = false
+summary_enabled = true
+[c]
+model = mock/c
+backend = kimi
+review_enabled = true
+summary_enabled = true
+[d]
+model = mock/d
+backend = cursor
+review_enabled = false
+summary_enabled = false
+""", encoding="utf-8")
+        _, data = self.result(self.invoke("--review-timeout", "5s", "--summary-timeout", "3s",
+                                          "审核代码", defaults=False), status="complete")
+        self.assertEqual({row["request"]["model"] for row in self.calls("review")}, {"a", "c"})
+        self.assertEqual(data["summarizer"]["name"], "b")
+        self.assertEqual({row["request"]["model"] for row in self.calls("summary")}, {"b"})
+
+    def test_review_models_ignores_models_without_review_role(self):
+        self.write_role_config()
+        result = self.invoke("--review-models", "c d", "--review-timeout", "5s",
+                             "--summary-timeout", "3s", "审核代码", defaults=False)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("未匹配到启用审核的模型", result.stdout)
+        self.assertEqual(self.calls(), [])
+        process = self.invoke("--review-models", "a c d", "--review-timeout", "5s",
+                              "--summary-timeout", "3s", "审核代码", defaults=False)
+        self.result(process, status="complete")
+        self.assertIn("忽略未启用审核的模型 c", process.stdout)
+        self.assertIn("忽略未启用审核的模型 d", process.stdout)
+        self.assertEqual({row["request"]["model"] for row in self.calls("review")}, {"a"})
+
+    def test_summarizer_must_have_summary_role(self):
+        self.write_role_config()
+        for name in ("b", "d"):
+            with self.subTest(summarizer=name):
+                result = self.invoke("--summarizer-model", name, "--review-timeout", "5s",
+                                     "--summary-timeout", "3s", "审核代码", defaults=False)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("错误：", result.stdout)
+                self.assertIn(f"模型 {name}", result.stdout)
+                self.assertEqual(self.calls(), [])
+
+    def test_invalid_role_config_fails_before_launch(self):
+        cases = {
+            "缺 review_enabled": ("[a]\nmodel = mock/a\nbackend = opencode\nsummary_enabled = true\n",
+                                  ("a", "review_enabled")),
+            "缺 summary_enabled": ("[a]\nmodel = mock/a\nbackend = opencode\nreview_enabled = true\n",
+                                   ("a", "summary_enabled")),
+            "review_enabled 取值 yes": ("[a]\nmodel = mock/a\nbackend = opencode\n"
+                                        "review_enabled = yes\nsummary_enabled = true\n",
+                                        ("review_enabled", "yes")),
+            "summary_enabled 取值 True": ("[a]\nmodel = mock/a\nbackend = opencode\n"
+                                          "review_enabled = true\nsummary_enabled = True\n",
+                                          ("summary_enabled", "True")),
+            "全部未启用审核": ("[a]\nmodel = mock/a\nbackend = opencode\n"
+                              "review_enabled = false\nsummary_enabled = true\n",
+                              ("review_enabled",)),
+            "全部未启用汇总": ("[a]\nmodel = mock/a\nbackend = opencode\n"
+                              "review_enabled = true\nsummary_enabled = false\n",
+                              ("summary_enabled",)),
+            "默认汇总模型未启用汇总": ("[a]\nmodel = mock/a\nbackend = opencode\n"
+                                      "review_enabled = true\nsummary_enabled = false\n"
+                                      "[b]\nmodel = mock/b\nbackend = codex\n"
+                                      "review_enabled = false\nsummary_enabled = true\n"
+                                      "[summarizer]\nmodel = a\n",
+                                      ("默认汇总模型 a", "summary_enabled")),
+        }
+        for name, (text, expected) in cases.items():
+            with self.subTest(name=name):
+                self.config.write_text(text, encoding="utf-8")
+                result = self.invoke("审核代码", defaults=False)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("错误：", result.stdout)
+                for fragment in expected:
+                    self.assertIn(fragment, result.stdout)
+                listed = self.invoke("--list-models", defaults=False)
+                self.assertEqual(listed.returncode, 1, listed.stdout)
                 self.assertEqual(self.calls(), [])
 
 

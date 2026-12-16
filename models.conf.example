@@ -2,36 +2,53 @@
 #
 # 复制为 models.conf 后，按本机已安装的命令行工具修改模型ID。
 # 每个模型一个小节，小节名即模型短名称（出现顺序即编号顺序）：
-#   model   = 模型ID（必填）
-#   backend = 调用后端（可选，默认 opencode；可选值：opencode、codex、kimi、cursor、agycli、devin）
-#   effort  = 思考强度（可选，值原样传给后端；省略时 codex 传 high、其他后端不传，
-#             使用命令行程序自身默认；kimi、devin 不支持，配置了会报错）
+#   model           = 模型ID（必填）
+#   backend         = 调用后端（可选，默认 opencode；可选值：opencode、codex、kimi、cursor、agycli、devin）
+#   effort          = 思考强度（可选，值原样传给后端；省略时 codex 传 high、其他后端不传，
+#                     使用命令行程序自身默认；kimi、devin 不支持，配置了会报错）
+#   review_enabled  = 是否参与审核（必填，只能是 true 或 false）
+#   summary_enabled = 是否可以担任汇总模型（必填，只能是 true 或 false）
+#
+# 四种角色：两个开关都为 true = 审核+汇总；仅 review_enabled 为 true = 仅审核；
+# 仅 summary_enabled 为 true = 仅汇总；都为 false = 停用（仍校验 model/backend/effort）。
 #
 # [summarizer] 小节指定默认汇总模型：
-#   model   = 模型短名称
+#   model   = 模型短名称（必须启用汇总；省略本小节时取第一个启用汇总的模型）
 
 [codex]
 model = gpt-6-astra
 backend = codex
+review_enabled = true
+summary_enabled = true
 
 [glm]
 model = provider/model-id
+review_enabled = true
+summary_enabled = true
 
 [gemini]
 model = gemini-3.8-flash-high
 backend = agycli
+review_enabled = true
+summary_enabled = false
 
 [grok]
 model = grok-4.7-xhigh
 backend = cursor
+review_enabled = true
+summary_enabled = true
 
 [kimi]
 model = provider/model-id
 backend = kimi
+review_enabled = true
+summary_enabled = true
 
 [swe]
 model = swe-2-max
 backend = devin
+review_enabled = true
+summary_enabled = true
 
 [summarizer]
 model = glm

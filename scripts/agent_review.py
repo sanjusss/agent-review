@@ -119,16 +119,24 @@ class Parser(argparse.ArgumentParser):
 
 def parser():
     p = Parser(prog='agent-review.sh', description='所有模型独立审核相同范围，默认保存到独立临时目录。')
-    p.add_argument('--review-models', help='审核模型短名称，空格分隔；默认全部')
-    p.add_argument('--summarizer-model', help='汇总模型短名称')
+    p.add_argument('--review-models', help='审核模型短名称，空格分隔；默认全部启用审核的模型')
+    p.add_argument('--summarizer-model', help='汇总模型短名称，须已启用汇总')
     p.add_argument('--config', default=os.environ.get('AGENT_REVIEW_CONFIG', str(ROOT / 'models.conf')),
                    help='仅用户明确授权时指定配置；默认使用同目录 `models.conf`')
-    p.add_argument('--list-models', action='store_true', help='列出可用模型及默认汇总模型后退出')
+    p.add_argument('--list-models', action='store_true', help='列出可用模型、角色及默认汇总模型后退出')
     p.add_argument('--review-timeout', type=duration, default=2000, help='每模型审核预算，默认 2000 秒，最多尝试两次')
-    p.add_argument('--summary-timeout', type=duration, default=1200, help='每次汇总共用预算，默认 1200 秒，最多 3 次')
+    p.add_argument('--summary-timeout', type=duration, default=1200, help='汇总时间上限，默认 1200 秒，只运行一次')
     p.add_argument('content', nargs='?', help='审核内容')
     p.add_argument('report', nargs='?', help='报告路径；默认本次临时目录/report.md')
     return p
+
+
+def role_switch(cfg, name, key):
+    value = cfg.get(name, key, fallback=None)
+    require(value is not None, f'模型 {name} 缺少 {key}，取值只能是 true 或 false')
+    value = value.strip()
+    require(value in ('true', 'false'), f'模型 {name} 的 {key} 只能是 true 或 false：{value}')
+    return value == 'true'
 
 
 def load_config(path):
@@ -145,10 +153,17 @@ def load_config(path):
         effort = cfg.get(name, 'effort', fallback='').strip()
         error = effort_error(backend, model_id, effort)
         require(not error, f'模型 {name} 的配置无效：{error}')
-        models[name] = dict(name=name, model_id=model_id, backend=backend, effort=effort)
+        models[name] = dict(name=name, model_id=model_id, backend=backend, effort=effort,
+                             review_enabled=role_switch(cfg, name, 'review_enabled'),
+                             summary_enabled=role_switch(cfg, name, 'summary_enabled'))
     require(models, '配置文件未定义模型')
-    default = cfg.get('summarizer', 'model', fallback=next(iter(models))).strip()
+    require(any(m['review_enabled'] for m in models.values()),
+            '配置文件没有启用审核的模型，至少一个模型需设置 review_enabled = true')
+    summarizers = [n for n, m in models.items() if m['summary_enabled']]
+    require(summarizers, '配置文件没有启用汇总的模型，至少一个模型需设置 summary_enabled = true')
+    default = cfg.get('summarizer', 'model', fallback=summarizers[0]).strip()
     require(default in models, '默认汇总模型未定义')
+    require(models[default]['summary_enabled'], f'默认汇总模型 {default} 未启用汇总（summary_enabled = false）')
     return models, default
 
 
@@ -158,6 +173,24 @@ def normalize_report(path):
     return value.parent.resolve() / value.name
 
 
+def attempt_error(rc, reason, exists, text):
+    if reason:
+        return reason
+    if not exists:
+        return f'退出码 {rc}，未生成结果文件' if rc else '未生成结果文件'
+    if not text:
+        return f'退出码 {rc}，结果文件为空' if rc else '结果文件为空'
+    return f'退出码 {rc}，正文可能不完整'
+
+
+def answer_state(item):
+    return '完成' if item['status'] == 'complete' else '未完成，正文可能中断'
+
+
+def missing_text(missing):
+    return '、'.join(f"{item['model']}（{item['error'] or '无正文'}）" for item in missing) or '无'
+
+
 class ReviewRun:
     def __init__(self, args, models, default):
         self.args = args
@@ -165,17 +198,21 @@ class ReviewRun:
         self.mutex = threading.RLock()
         self.old_handlers = {}
         require(args.content and args.content.strip(), '缺少审核内容')
-        names = list(models)
+        names = [name for name, model in models.items() if model['review_enabled']]
         if args.review_models is not None:
             names = []
             for name in args.review_models.split():
                 if name not in models:
                     print(f'警告：忽略未知模型 {name}', file=sys.stderr)
+                elif not models[name]['review_enabled']:
+                    print(f'警告：忽略未启用审核的模型 {name}', file=sys.stderr)
                 elif name not in names:
                     names.append(name)
-            require(names, '`--review-models` 未匹配到有效模型')
+            require(names, '`--review-models` 未匹配到启用审核的模型')
         summarizer = args.summarizer_model or default
         require(summarizer in models, '汇总模型未定义')
+        require(models[summarizer]['summary_enabled'],
+                f'模型 {summarizer} 未启用汇总（summary_enabled = false），不能作为汇总模型')
         parent = Path(os.environ.get('TMPDIR') or '/tmp').expanduser()
         self.directory = Path(tempfile.mkdtemp(prefix='agent-review-', dir=parent)).resolve()
         work_dir = str(Path.cwd().resolve())
@@ -184,12 +221,12 @@ class ReviewRun:
         # 在开始之前创建父目录；报告由原子替换写入，不交给模型写入。
         report.parent.mkdir(parents=True, exist_ok=True)
         report = normalize_report(report)
-        self.state = dict(version=2, run_id=uuid.uuid4().hex, run_dir=str(self.directory), work_dir=work_dir,
+        self.state = dict(version=3, run_id=uuid.uuid4().hex, run_dir=str(self.directory), work_dir=work_dir,
                           content=args.content, report_path=str(report), report_current=False,
                           status='running', created_at=time.time(),
                           models={f'm{i}': dict(models[name], status='pending', attempts=[], elapsed=0.0,
                                                 error='', answer='') for i, name in enumerate(names, 1)},
-                          summarizer=models[summarizer], history=[], summary_attempts=[])
+                          summarizer=models[summarizer], history=[], summary=None)
         self.state['history'].append(dict(started_at=time.time(), review_timeout=args.review_timeout,
                                           summary_timeout=args.summary_timeout))
         self.log(f'临时目录：{self.directory}')
@@ -216,15 +253,13 @@ class ReviewRun:
     def summary_prompt(self, answers, missing, result_file, prompt_file):
         blocks = []
         for item in answers:
-            state = '完成' if item['status'] == 'complete' else '未完成，正文可能中断'
-            blocks.append(f"### 模型 {item['model']}（{state}）\n{item['text']}")
-        missing_text = '、'.join(f"{item['model']}（{item['error'] or '无正文'}）" for item in missing) or '无'
+            blocks.append(f"### 模型 {item['model']}（{answer_state(item)}）\n{item['text']}")
         return (SUMMARY_RULES
                 + f"\n\n审核范围：{self.state['content']}"
                 + f"\n被审核项目目录（只读，仅用于理解和合并发现）：{self.state['work_dir']}"
                 + f"\n本次提示词文件（只读）：{prompt_file}"
                 + f"\n本次结果文件（唯一可写路径）：{result_file}"
-                + f"\n未产出正文的模型：{missing_text}"
+                + f"\n未产出正文的模型：{missing_text(missing)}"
                 + '\n\n以下是各模型的审核结论：\n\n' + '\n\n'.join(blocks) + '\n')
 
     def run_cli(self, model, build_prompt, output_dir, deadline, summary=False, aggregate=None):
@@ -294,16 +329,7 @@ class ReviewRun:
                 with self.mutex:
                     model['attempts'].append(dict(attempt=attempt, rc=rc, elapsed=elapsed,
                                                   chars=len(text), ok=valid, path=str(attempt_dir)))
-                    if valid:
-                        model['error'] = ''
-                    elif reason:
-                        model['error'] = reason
-                    elif not exists:
-                        model['error'] = f'退出码 {rc}，未生成结果文件' if rc else '未生成结果文件'
-                    elif not text:
-                        model['error'] = f'退出码 {rc}，结果文件为空' if rc else '结果文件为空'
-                    else:
-                        model['error'] = f'退出码 {rc}，正文可能不完整'
+                    model['error'] = '' if valid else attempt_error(rc, reason, exists, text)
                     self.save()
                 if valid:
                     answered = True
@@ -339,30 +365,28 @@ class ReviewRun:
             path = Path(model['answer']) if model.get('answer') else None
             text = path.read_text(encoding='utf-8', errors='replace').strip() if path and path.is_file() else ''
             if text:
-                answers.append(dict(model=model['name'], status=model['status'], text=text))
+                answers.append(dict(model=model['name'], status=model['status'], text=text, path=str(path)))
             else:
                 missing.append(dict(model=model['name'], error=model.get('error', '')))
         return answers, missing
 
     def summarize(self, answers, missing):
+        if self.stop.is_set():
+            return None
         summary_dir = self.directory / 'summary'
         summary_dir.mkdir(exist_ok=True)
-        for attempt in range(1, 4):
-            if self.stop.is_set():
-                return None
-            deadline = time.monotonic() + self.args.summary_timeout
-            target = summary_dir / f'attempt-{attempt}'
-            self.log(f'汇总第 {attempt}/3 次尝试')
-            rc, elapsed, _reason, text, _exists = self.run_cli(
-                self.state['summarizer'], lambda result_file, prompt_file: self.summary_prompt(answers, missing, result_file, prompt_file),
-                target, deadline, summary=True)
-            ok = rc == 0 and bool(text)
-            self.state['summary_attempts'].append(dict(attempt=attempt, rc=rc, elapsed=elapsed,
-                                                       chars=len(text), complete=ok))
-            self.save()
-            if ok:
-                atomic_write(summary_dir / 'report-body.md', text + '\n')
-                return text
+        deadline = time.monotonic() + self.args.summary_timeout
+        self.log(f"启动汇总：{self.state['summarizer']['name']}")
+        rc, elapsed, reason, text, exists = self.run_cli(
+            self.state['summarizer'], lambda result_file, prompt_file: self.summary_prompt(answers, missing, result_file, prompt_file),
+            summary_dir, deadline, summary=True)
+        ok = rc == 0 and bool(text)
+        self.state['summary'] = dict(rc=rc, elapsed=elapsed, chars=len(text), complete=ok,
+                                     error='' if ok else attempt_error(rc, reason, exists, text))
+        self.save()
+        if ok:
+            atomic_write(summary_dir / 'report-body.md', text + '\n')
+            return text
         return None
 
     def run(self):
@@ -388,9 +412,14 @@ class ReviewRun:
                 self.state['status'] = 'interrupted'
                 return 130
             if body is None:
-                self.state['status'] = 'failed'
-                self.log('汇总失败；原报告未替换，原始结果已保留。')
-                return 1
+                self.state['status'] = 'summary_failed'
+                self.log(f"汇总失败：{self.state['summary']['error']}；原报告未替换。")
+                self.log('调用方需直接读取以下审核结果，自行汇总并核实：')
+                for item in answers:
+                    self.log(f"- {item['model']}（{answer_state(item)}）：{item['path']}")
+                self.log(f'未产出正文的模型：{missing_text(missing)}')
+                self.log('审核状态：summary_failed')
+                return 2
             # 报告只有汇总正文；运行状态看标准输出和运行目录，不写进报告。
             atomic_write(self.state['report_path'], body.rstrip() + '\n')
             self.state['report_current'] = True
@@ -410,9 +439,11 @@ def main(argv=None):
     try:
         models, default = load_config(args.config)
         if args.list_models:
-            print(f'{"name":<16} {"model_id":<36} {"backend":<10} effort')
+            print(f'{"name":<16} {"model_id":<36} {"backend":<10} {"effort":<8} roles')
             for model in models.values():
-                print(f'{model["name"]:<16} {model["model_id"]:<36} {model["backend"]:<10} {model.get("effort") or "-"}')
+                roles = ','.join(role for role in ('review', 'summary') if model[role + '_enabled']) or 'disabled'
+                print(f'{model["name"]:<16} {model["model_id"]:<36} {model["backend"]:<10} '
+                      f'{model.get("effort") or "-":<8} {roles}')
             print(f'\ndefault_summarizer={default}')
             return 0
         run = ReviewRun(args, models, default)
